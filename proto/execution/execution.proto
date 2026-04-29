@@ -1,0 +1,49 @@
+syntax = "proto3";
+
+package execution;
+
+option go_package = "hft-engine/pkg/proto/execution";
+
+// ExecutionLog represents a single order execution event streamed to clients.
+message ExecutionLog {
+  string order_id    = 1;
+  string symbol      = 2;
+  string asset_class = 3;  // STOCK | CRYPTO | FOREX
+  double quantity    = 4;
+  double price       = 5;
+  double vwap        = 6;  // current VWAP for the symbol
+  string status      = 7;  // FILLED | PARTIAL | REJECTED
+  int64  timestamp   = 8;  // UnixNano
+  string exchange    = 9;
+  string algo        = 10; // VWAP | TWAP | MARKET
+}
+
+// SubscribeRequest is sent by a client to start receiving execution logs.
+message SubscribeRequest {
+  string           client_id = 1;
+  repeated string  symbols   = 2; // empty = all symbols
+}
+
+// VWAPRequest queries the current VWAP for a symbol.
+message VWAPRequest {
+  string symbol = 1;
+}
+
+// VWAPResponse returns the current VWAP snapshot.
+message VWAPResponse {
+  string symbol       = 1;
+  double vwap         = 2;
+  double total_volume = 3;
+  double total_value  = 4;
+  int64  trade_count  = 5;
+}
+
+// ExecutionService provides real-time execution data to external clients.
+service ExecutionService {
+  // SubscribeExecutionLogs streams execution events to the subscriber.
+  rpc SubscribeExecutionLogs(SubscribeRequest) returns (stream ExecutionLog);
+
+  // GetVWAP returns a point-in-time VWAP snapshot for the requested symbol.
+  rpc GetVWAP(VWAPRequest) returns (VWAPResponse);
+}
+
