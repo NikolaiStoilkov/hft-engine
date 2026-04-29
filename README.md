@@ -21,7 +21,15 @@ A high-frequency trading (HFT) execution engine written in Go. The engine contin
 11. [End-to-End Signal Lifecycle](#11-end-to-end-signal-lifecycle)
 12. [Configuration Reference](#12-configuration-reference)
 13. [Running & Building](#13-running--building)
-14. [Testing](#14-testing)
+15. [MEXC Live Trading Integration](#15-mexc-live-trading-integration)
+    - 15.1 [Overview](#151-overview)
+    - 15.2 [Types — `types.go`](#152-types--typesgo)
+    - 15.3 [REST Client — `client.go`](#153-rest-client--clientgo)
+    - 15.4 [Exchange Adapter — `adapter.go`](#154-exchange-adapter--adaptergo)
+    - 15.5 [WebSocket Market-Data Stream — `stream.go`](#155-websocket-market-data-stream--streamgo)
+    - 15.6 [Wiring in `main.go`](#156-wiring-in-maingo)
+    - 15.7 [End-to-End MEXC Signal Lifecycle](#157-end-to-end-mexc-signal-lifecycle)
+16. [Testing](#16-testing)
 
 ---
 
@@ -570,7 +578,299 @@ Send `SIGINT` (Ctrl-C) or `SIGTERM`. The engine will:
 
 ---
 
-## 14. Testing
+## 15. MEXC Live Trading Integration
+
+---
+
+### 15.1 Overview
+
+The `internal/exchange/mexc` package replaces the simulated exchange adapters and the random signal generator with real market connectivity when MEXC API credentials are provided. It consists of four files that together form a complete bridge between the engine and the MEXC Spot v3 API:
+
+```
+internal/exchange/mexc/
+├── types.go    — all REST and WebSocket message types
+├── client.go   — authenticated HTTP REST client
+├── adapter.go  — exchange.Adapter implementation (order execution)
+└── stream.go   — WebSocket market-data stream (signal source)
+```
+
+When active, **live MEXC trade events replace the random signal generator** as the source of `MarketSignal` values, and **real orders are placed on MEXC** instead of going to a simulated adapter. Everything else in the pipeline — worker pool, algorithm routing, VWAP/TWAP handlers, fan-out, gRPC streaming — is completely unchanged.
+
+---
+
+### 15.2 Types — `types.go`
+
+All shared data structures for the MEXC API are declared here. The file is split into two sections.
+
+**REST types**
+
+| Type | Values / Fields | Purpose |
+|---|---|---|
+| `OrderSide` | `BUY`, `SELL` | Which direction an order is placed |
+| `OrderType` | `MARKET`, `LIMIT`, `LIMIT_MAKER` | Execution model: immediate fill vs. resting book order |
+| `TimeInForce` | `GTC`, `IOC`, `FOK` | How long a LIMIT order stays alive |
+| `OrderStatus` | `NEW`, `FILLED`, `PARTIALLY_FILLED`, `CANCELED` | Lifecycle states returned by MEXC |
+| `PlaceOrderRequest` | `Symbol`, `Side`, `Type`, `Quantity` (string), `Price` (string), `TimeInForce`, `NewClientOrderID` | Parameters sent to `POST /api/v3/order`. `Quantity` and `Price` are strings — not floats — to preserve exact decimal representation and avoid floating-point drift on the wire |
+| `PlaceOrderResponse` | `OrderID`, `ExecutedQty`, `Price`, `Status`, … | JSON response body from MEXC after order placement |
+| `APIError` | `Code int`, `Message string` | Structured MEXC error; implements the `error` interface as `"MEXC API error <code>: <msg>"` |
+
+**WebSocket types**
+
+| Type | Channel / Purpose |
+|---|---|
+| `WsPingMsg` | Sent every 20 s to keep the connection alive (`{"method":"PING"}`) |
+| `WsSubscribeMsg` | Sent once after connect to subscribe to channels (`{"method":"SUBSCRIPTION","params":[…]}`) |
+| `WsMiniTickerData` / `WsMiniTickerMsg` | Periodic price summary per symbol: last price, 24 h high/low, base and quote volume |
+| `WsTradeEntry` / `WsTradeData` / `WsTradeMsg` | Individual matched trades: price, quantity, taker side (1=BUY, 2=SELL), timestamp |
+
+---
+
+### 15.3 REST Client — `client.go`
+
+`Client` wraps `net/http` and handles all authentication boilerplate so higher layers deal only with typed request/response objects.
+
+#### MEXC Authentication Protocol
+
+Every signed endpoint requires three things:
+
+1. **`X-MEXC-APIKEY` header** — the raw API key.
+2. **`timestamp` query parameter** — current Unix milliseconds (`time.Now().UnixMilli()`).
+3. **`signature` query parameter** — `HMAC-SHA256(secretKey, url_encoded_params)` encoded as a lowercase hex string.
+
+The signature is computed over the **full sorted query string** (excluding the `signature` key itself). `url.Values.Encode()` sorts keys alphabetically, which matches MEXC's requirement exactly.
+
+**Signing order in code:**
+```
+params.Set("timestamp", now)
+params.Set("signature", c.sign(params))   // sign() evaluates params BEFORE
+                                           // "signature" is added — correct
+```
+Go's argument evaluation order guarantees `c.sign(params)` runs before `params.Set` modifies the map, so the signed payload never contains the `signature` key.
+
+#### `PlaceOrder(ctx, req) (*PlaceOrderResponse, error)`
+
+1. Builds `url.Values` from all `PlaceOrderRequest` fields.
+2. Conditionally adds `price` and `timeInForce` (only for LIMIT orders).
+3. Adds `recvWindow=5000` — the tolerance window (ms) MEXC allows between the request timestamp and its server clock.
+4. Signs and appends `signature`.
+5. Sends `POST https://api.mexc.com/api/v3/order?<all params>` with `X-MEXC-APIKEY` header.
+6. On HTTP 200: deserialises `PlaceOrderResponse`.
+7. On non-200: tries to deserialise `APIError`; falls back to a plain `fmt.Errorf` with the raw body and status code.
+
+`NewClientWithBaseURL` allows pointing at a stub server for integration tests — the `MEXC_BASE_URL` environment variable in `main.go` feeds this path.
+
+---
+
+### 15.4 Exchange Adapter — `adapter.go`
+
+`Adapter` implements the `exchange.Adapter` interface and routes execution reports produced by the algorithm layer to the MEXC REST API.
+
+#### Algorithm → MEXC Order Type Mapping
+
+| Internal algo | MEXC order type | Reason |
+|---|---|---|
+| `AlgoMarket` | `MARKET` | No price preference; fills immediately at the best available bid/ask |
+| `AlgoVWAP` | `LIMIT` at VWAP price (GTC) | The algorithm has computed a target price — a limit order lets the exchange rest the order at that level rather than crossing at the spread |
+| `AlgoTWAP` | `MARKET` | TWAP already controls timing externally by scheduling slices; each slice is executed as a market order for maximum fill certainty |
+
+#### `SendOrder(ctx, report)` — step by step
+
+1. **Symbol normalisation** — converts `"BTC-USDT"` → `"BTCUSDT"` by stripping hyphens and slashes and uppercasing.
+2. **Side mapping** — `assets.OrderSideSell` → `SideSell`; everything else → `SideBuy`.
+3. **Order type** — `toMexcOrderType` checks `report.Algo` and `report.AvgPrice` to produce `(OrderType, priceString)`.
+4. **Idempotency key** — `NewClientOrderID` is set to `"hft-<SYMBOL>-<UnixNano>"`, giving MEXC a unique key it can use to deduplicate retried requests.
+5. **Quantity serialisation** — `formatQty` formats the float64 to 8 decimal places (MEXC's precision requirement for most pairs).
+6. **Price serialisation** — `formatPrice` uses adaptive precision:
+   - `price >= 1000` → 2 decimal places (e.g. BTC at $65 000.00)
+   - `price >= 1`    → 4 decimal places (e.g. ETH at $3 200.0000)
+   - `price < 1`     → 8 decimal places (e.g. sub-dollar tokens)
+7. **REST call** — delegates to `client.PlaceOrder(ctx, req)`.
+8. **Report mutation** — on success, overwrites `report.OrderID`, `report.Status`, `report.FilledQty`, and `report.AvgPrice` with the exchange-confirmed values. On failure, sets `report.Status = REJECTED` and returns the error.
+
+All three counters (`orderCount`, `fillCount`, `rejectCount`) are `atomic.Int64` — lock-free, hot-path safe.
+
+The line `var _ innerexchange.Adapter = (*Adapter)(nil)` is a compile-time assertion that `*Adapter` fully satisfies the `exchange.Adapter` interface. If `SendOrder` or `Name` ever drifts out of sync with the interface definition, the build fails immediately.
+
+---
+
+### 15.5 WebSocket Market-Data Stream — `stream.go`
+
+`Stream` connects to `wss://wss.mexc.com/ws`, subscribes to live market data, and converts each event into a `MarketSignal` that is submitted directly to the engine.
+
+#### Channel subscriptions (per symbol)
+
+| Channel pattern | Data provided | Used for |
+|---|---|---|
+| `spot@public.deals.v3.api@<SYM>` | Individual matched trades: price, base-asset qty, taker side (1=BUY / 2=SELL), Unix-ms timestamp | Primary signal source — provides real per-trade price and volume for accurate VWAP accumulation and directional signals |
+| `spot@public.miniTicker.v3.api@<SYM>` | Periodic price summary: last price, 24 h high/low, 24 h base/quote volume | Heartbeat fallback — emits a signal when no individual trades arrive for a symbol, keeping the VWAP tracker and stats reporter alive |
+
+#### Connection lifecycle inside `connect(ctx)`
+
+**Step 1 — Dial**
+`websocket.DefaultDialer.DialContext(ctx, wsURL, nil)` opens a TLS WebSocket to MEXC. If the context is already cancelled, the dial returns immediately.
+
+**Step 2 — Context-aware close**
+A dedicate goroutine (`go func() { <-ctx.Done(); closeConn() }()`) closes the connection the moment the context is cancelled. Closing the connection makes the blocking `conn.ReadMessage()` call in the read loop return with an error, which is then identified as a graceful shutdown by checking `ctx.Err()`. `sync.Once` prevents double-close panics if `closeConn` is called by both the deferred path and the goroutine.
+
+**Step 3 — Write mutex**
+`gorilla/websocket` allows exactly one concurrent writer. Both the initial subscription message and the periodic ping goroutine write to the same connection, so a `sync.Mutex` (`wmu`) serialises all writes via a local `write(v any) error` closure.
+
+**Step 4 — Subscribe**
+Sends one `WsSubscribeMsg` with all channel strings:
+```json
+{
+  "method": "SUBSCRIPTION",
+  "params": [
+    "spot@public.deals.v3.api@BTCUSDT",
+    "spot@public.miniTicker.v3.api@BTCUSDT",
+    "spot@public.deals.v3.api@ETHUSDT",
+    "spot@public.miniTicker.v3.api@ETHUSDT"
+  ]
+}
+```
+
+**Step 5 — Ping goroutine**
+MEXC does not use the WebSocket protocol-level ping frame. Instead, it requires an application-level `{"method":"PING"}` message every ~20 s or the server closes the connection. A dedicated goroutine ticks every `pingInterval = 20 s` and sends the ping via the write mutex. It exits when `ctx.Done()` fires.
+
+**Step 6 — Read loop**
+```
+conn.SetReadDeadline(now + 60 s)
+loop:
+    raw = conn.ReadMessage()        ← blocks
+    conn.SetReadDeadline(now + 60 s) ← reset on each message
+    handleMessage(raw)
+```
+The 60 s read deadline catches silent disconnections where the TCP connection drops without a FIN (e.g. NAT timeout). Because MEXC sends pings/data at least every 20 s, the 60 s window is generous enough to never fire under normal conditions.
+
+#### Message routing — `handleMessage`
+
+First deserialises only the `"c"` (channel) field of the raw JSON frame. If the channel is empty (ACK to subscribe, PONG to ping, malformed frame) the message is silently discarded. Otherwise it routes:
+
+- channel contains `"deals"` → `handleDeals`
+- channel contains `"miniTicker"` → `handleMiniTicker`
+
+#### `handleDeals` — signal generation from trades
+
+For each `WsTradeEntry` in the batch:
+1. Parses `Price` and `Quantity` from strings to `float64`. Skips the entry on parse error or zero/negative price.
+2. Converts `Side` (`1`/`2`) to `Direction` (`+1`/`-1`). `Side=1` means a BUY aggressor crossed the spread — typically bullish price pressure. `Side=2` means a SELL aggressor — typically bearish.
+3. Uses the exchange-provided `Timestamp` (Unix ms) as `ReceivedAt` when available, falls back to `time.Now()`.
+4. Calls `emit` → `OnSignal(sig)` → `eng.Submit(sig)` (non-blocking).
+
+#### `handleMiniTicker` — heartbeat signals
+
+1. Parses `LastPrice`. Skips if invalid.
+2. Computes `Direction` by comparing `LastPrice` to the previous tick stored in `s.lastPrices` (`sync.Map`, keyed by MEXC symbol string). Up → `+1`, down → `-1`, unchanged → `0`. Stores the new price.
+3. Volume is `24hVolume / 86 400` — a rough per-second estimate used for VWAP weighting when no deal-level data is available.
+
+#### `denormalizeSymbol`
+
+MEXC sends symbols without separators (`"BTCUSDT"`), but the engine's internal representation uses `"BTC-USDT"`. The function checks known quote-currency suffixes longest-first (`USDT`, `USDC`, `BUSD`, `BTC`, `ETH`, `BNB`, `USD`) to avoid ambiguous splits (e.g. `"BTCETH"` must not be mistaken as `"BTC-ETH"` if `BTC` is checked before `ETH`).
+
+#### Reconnection
+
+`Run` wraps `connect` in an infinite retry loop. After any `connect` error, it logs a warning and waits `reconnectDelay = 3 s` before the next dial. When the context is cancelled, `connect` returns `nil` (not an error) and `Run` exits cleanly.
+
+---
+
+### 15.6 Wiring in `main.go`
+
+Three environment variables control MEXC behaviour at startup:
+
+| Variable | Required | Description |
+|---|---|---|
+| `MEXC_API_KEY` | Yes (for live) | MEXC API key — read-only or spot-trading permission required |
+| `MEXC_SECRET_KEY` | Yes (for live) | MEXC secret key used for HMAC signing |
+| `MEXC_BASE_URL` | No | Overrides `https://api.mexc.com` (e.g. local stub for testing) |
+
+**Startup logic:**
+
+```
+↓ adapters := exchange.DefaultAdapters()   (NYSE, NASDAQ, BINANCE, FOREX)
+
+if MEXC_API_KEY + MEXC_SECRET_KEY set:
+    adapters["MEXC"] = mexc.NewAdapter(...)
+    log: "MEXC live trading adapter registered"
+
+↓ engine created with all adapters (simulated + MEXC)
+
+if mexcEnabled:
+    stream = mexc.NewStream({Symbols: ["BTCUSDT","ETHUSDT"], Exchange: "MEXC", ...})
+    go stream.Run(ctx)          ← replaces runSignalGenerator
+else:
+    go runSignalGenerator(ctx, eng)
+go runStatsReporter(ctx, eng)
+```
+
+When MEXC is enabled:
+- Signal flow: `MEXC WebSocket deals/miniTicker` → `Stream.OnSignal` → `eng.Submit` → worker pool → `dispatch` → VWAP/Market handler → `adapters["MEXC"].SendOrder` → `client.PlaceOrder` → **real MEXC order**
+- The simulated adapters (`NYSE`, `NASDAQ`, `BINANCE`, `FOREX`) remain registered but will only be used if a signal comes in with one of those exchange names — which won't happen while the MEXC stream is the sole signal source.
+
+When MEXC is **not** enabled, the codebase behaves identically to the original: random signal generator + simulated exchange adapters. No configuration change is required to go back to simulation mode.
+
+---
+
+### 15.7 End-to-End MEXC Signal Lifecycle
+
+```
+[MEXC WebSocket  wss://wss.mexc.com/ws]
+     │  spot@public.deals.v3.api@BTCUSDT
+     │  {"c":"...deals...@BTCUSDT","d":{"deals":[{"p":"65000.50","v":"0.001","S":1,"t":1714401234567}]}}
+     ▼
+stream.handleDeals
+  Parses price=65000.50, vol=0.001, side=1 → Direction=+1
+  Builds MarketSignal{Symbol:"BTC-USDT", Exchange:"MEXC", Price:65000.50,
+                      Volume:0.001, Direction:+1, ReceivedAt:UnixMilli(t)}
+     │
+     ▼
+eng.Submit(sig)
+  Non-blocking → pool.signalCh (cap 65 536)
+     │
+     ▼  (one of 32 workers)
+engine.dispatch
+  Direction=+1 != 0 → AlgoVWAP
+  VWAPHandler: records price×volume, computes running VWAP
+  Returns ExecutionReport{Algo:VWAP, AvgPrice:<current VWAP>, Side:BUY, ...}
+     │
+  exchanges["MEXC"] found → adapter.SendOrder(ctx, report)
+     │
+     ▼
+mexc.Adapter.SendOrder
+  normalizeSymbol("BTC-USDT") → "BTCUSDT"
+  toMexcOrderType(VWAP, 65001.23) → (LIMIT, "65001.23")
+  formatQty(0.001) → "0.00100000"
+  PlaceOrderRequest{Symbol:"BTCUSDT", Side:BUY, Type:LIMIT,
+                    Quantity:"0.00100000", Price:"65001.23",
+                    NewClientOrderID:"hft-BTCUSDT-<ns>"}
+     │
+     ▼
+mexc.Client.PlaceOrder
+  params: symbol=BTCUSDT&side=BUY&type=LIMIT&quantity=0.00100000
+          &price=65001.23&timeInForce=GTC&newClientOrderId=hft-...
+          &recvWindow=5000&timestamp=<UnixMilli>
+  sign(params) → HMAC-SHA256(secretKey, sorted_query_string)
+  POST https://api.mexc.com/api/v3/order?<params>&signature=<hex>
+  Header: X-MEXC-APIKEY: <apiKey>
+     │
+     ▼  MEXC responds: {"orderId":"123456","status":"FILLED","executedQty":"0.00100000",...}
+  report.OrderID = "123456"
+  report.Status  = FILLED
+  report.FilledQty = 0.001
+     │
+     ▼
+engine.resultFanOut
+  Sends *ExecutionReport to all subscriber channels
+     │
+     ▼
+grpcserver.SubscribeExecutionLogs
+  Converts report → pb.ExecutionLog{OrderId:"123456", Symbol:"BTC-USDT",
+                                     Algo:"VWAP", Status:"FILLED", ...}
+  stream.Send(log) → delivered to gRPC client
+```
+
+---
+
+## 16. Testing
 
 ```bash
 go test ./...

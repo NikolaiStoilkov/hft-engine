@@ -1,0 +1,33 @@
+# Credentials & environment
+.env
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+secrets/
+config.local.*
+
+# Build output
+/bin/
+/dist/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Go toolchain
+*.test
+*.out
+vendor/
+go.work.sum
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db

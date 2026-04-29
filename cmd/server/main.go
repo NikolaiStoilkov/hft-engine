@@ -13,6 +13,7 @@ import (
 	"hft-engine/internal/assets"
 	"hft-engine/internal/engine"
 	"hft-engine/internal/exchange"
+	"hft-engine/internal/exchange/mexc"
 	"hft-engine/internal/monitoring"
 	"hft-engine/pkg/grpcserver"
 )
@@ -55,6 +56,22 @@ func main() {
 
 	adapters := exchange.DefaultAdapters()
 
+	mexcAPIKey := os.Getenv("MEXC_API_KEY")
+	mexcSecretKey := os.Getenv("MEXC_SECRET_KEY")
+	mexcEnabled := mexcAPIKey != "" && mexcSecretKey != ""
+
+	if mexcEnabled {
+		baseURL := os.Getenv("MEXC_BASE_URL")
+		var adapter *mexc.Adapter
+		if baseURL != "" {
+			adapter = mexc.NewAdapterWithBaseURL(mexcAPIKey, mexcSecretKey, baseURL)
+		} else {
+			adapter = mexc.NewAdapter(mexcAPIKey, mexcSecretKey)
+		}
+		adapters["MEXC"] = adapter
+		slog.Info("MEXC live trading adapter registered")
+	}
+
 	tracker := algorithms.NewVWAPTracker()
 
 	router := engine.AlgorithmRouter{
@@ -77,12 +94,28 @@ func main() {
 	}()
 	defer srv.GracefulStop()
 
-	go runSignalGenerator(ctx, eng)
+	if mexcEnabled {
+		stream := mexc.NewStream(mexc.StreamConfig{
+			Symbols:    []string{"BTCUSDT", "ETHUSDT"},
+			AssetClass: assets.AssetClassCrypto,
+			Exchange:   "MEXC",
+			OnSignal: func(sig assets.MarketSignal) {
+				_ = eng.Submit(sig)
+			},
+		})
+		go stream.Run(ctx)
+		slog.Info("MEXC market data stream started",
+			"symbols", []string{"BTC-USDT", "ETH-USDT"},
+		)
+	} else {
+		go runSignalGenerator(ctx, eng)
+	}
 	go runStatsReporter(ctx, eng)
 
 	slog.Info("HFT engine running",
 		"grpc", grpcAddr,
 		"debug", debugAddr,
+		"mexc_live", mexcEnabled,
 	)
 
 	<-ctx.Done()
