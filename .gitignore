@@ -1,5 +1,6 @@
 # Credentials & environment
 .env
+.env.*
 *.pem
 *.key
 *.crt
